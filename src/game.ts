@@ -72,16 +72,32 @@ export class Game {
       const player = this.players[this.state.turn];
 
       try {
-        const { move, raw } = await player.getMove(this.state);
+        const result = await player.getMove(this.state);
+        const { move, raw } = result;
+        const thinking = (result as any).thinking ?? '';
 
         // Generate algebraic notation BEFORE applying the move
         const notation = moveToAlgebraic(this.state, move);
+
+        const movingPlayer = this.state.turn;
 
         // THE MERGE: apply move → produce complete new state
         this.state = applyMove(this.state, move);
 
         // Record in history
         this.state.moveHistory.push(notation);
+
+        if (!this.state.moveRecords) {
+          this.state.moveRecords = [];
+        }
+        this.state.moveRecords.push({
+          notation,
+          player: movingPlayer,
+          move,
+          thinking,
+          raw,
+          timestamp: Date.now(),
+        });
 
         this.onEvent({
           type: 'move',

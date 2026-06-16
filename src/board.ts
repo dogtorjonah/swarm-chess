@@ -51,6 +51,7 @@ export function createInitialState(): GameState {
     },
     enPassantTarget: null,
     moveHistory: [],
+    moveRecords: [],
     captured: { white: [], black: [] },
     isCheck: false,
     isCheckmate: false,
@@ -92,6 +93,7 @@ export function cloneState(state: GameState): GameState {
     castling: { ...state.castling },
     enPassantTarget: state.enPassantTarget ? { ...state.enPassantTarget } : null,
     moveHistory: [...state.moveHistory],
+    moveRecords: state.moveRecords ? state.moveRecords.map(r => ({ ...r, move: { ...r.move, from: { ...r.move.from }, to: { ...r.move.to } } })) : [],
     captured: {
       white: [...state.captured.white],
       black: [...state.captured.black],
@@ -545,32 +547,236 @@ export function parseAlgebraicMove(state: GameState, notation: string): Move | n
   }) ?? null;
 }
 
+// ── Advanced Board Analysis Helpers ───────────────────────────
+const PIECE_VALUES: Record<PieceKind, number> = { P: 1, N: 3, B: 3, R: 5, Q: 9, K: 0 };
+
+export function findAttackers(board: Board, target: Coords, byColor: Color): Array<{ piece: Piece; rank: number; file: number }> {
+  const attackers: Array<{ piece: Piece; rank: number; file: number }> = [];
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const p = board[r][f];
+      if (p && p.color === byColor) {
+        const from = { file: f, rank: r };
+        if (canPieceAttack(board, from, target, p)) {
+          attackers.push({ piece: p, rank: r, file: f });
+        }
+      }
+    }
+  }
+  attackers.sort((a, b) => PIECE_VALUES[a.piece.kind] - PIECE_VALUES[b.piece.kind]);
+  return attackers;
+}
+
+export interface HangingPiece {
+  piece: Piece;
+  rank: number;
+  file: number;
+  attacker: { piece: Piece; rank: number; file: number };
+  defended: boolean;
+}
+
+export function findHangingPieces(board: Board, color: Color): HangingPiece[] {
+  const enemy = color === 'white' ? 'black' : 'white';
+  const hanging: HangingPiece[] = [];
+
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const p = board[r][f];
+      if (p && p.color === color && PIECE_VALUES[p.kind] >= 3) {
+        const target = { file: f, rank: r };
+        const attackers = findAttackers(board, target, enemy);
+        if (attackers.length === 0) continue;
+        const defenders = findAttackers(board, target, color).filter(entry => entry.rank !== r || entry.file !== f);
+        const attacker = attackers[0];
+        if (attacker) {
+          hanging.push({ piece: p, rank: r, file: f, attacker, defended: defenders.length > 0 });
+        }
+      }
+    }
+  }
+  return hanging;
+}
+
+export function findThreats(board: Board, color: Color): string[] {
+  const enemy = color === 'white' ? 'black' : 'white';
+  const threats: string[] = [];
+
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const p = board[r][f];
+      if (p && p.color === color && PIECE_VALUES[p.kind] >= 3) {
+        const target = { file: f, rank: r };
+        const attackers = findAttackers(board, target, enemy);
+        if (attackers.length === 0) continue;
+        const attacker = attackers[0];
+        if (attacker) {
+          threats.push(`${UNICODE[attacker.piece.color][attacker.piece.kind]}${toAlgebraic({ file: attacker.file, rank: attacker.rank })} threatens ${UNICODE[p.color][p.kind]}${toAlgebraic(target)} (${PIECE_VALUES[p.kind]}pts)`);
+        }
+      }
+    }
+  }
+  return threats;
+}
+
+export function findPins(board: Board, color: Color): Array<{
+  piece: Piece;
+  rank: number;
+  file: number;
+  by: { piece: Piece; rank: number; file: number };
+}> {
+  const king = findKingCoords(board, color);
+  if (!king) return [];
+  const enemy = color === 'white' ? 'black' : 'white';
+  const pins: Array<{
+    piece: Piece;
+    rank: number;
+    file: number;
+    by: { piece: Piece; rank: number; file: number };
+  }> = [];
+
+  const rays: Array<[number, number]> = [
+    [-1, -1], [-1, 0], [-1, 1],
+    [0, -1], [0, 1],
+    [1, -1], [1, 0], [1, 1],
+  ];
+
+  for (const [dr, dc] of rays) {
+    let blocker: { piece: Piece; rank: number; file: number } | null = null;
+    let rank = king.rank + dr;
+    let file = king.file + dc;
+    while (rank >= 0 && rank < 8 && file >= 0 && file < 8) {
+      const piece = board[rank]?.[file] ?? null;
+      if (!piece) {
+        rank += dr;
+        file += dc;
+        continue;
+      }
+      if (!blocker) {
+        if (piece.color !== color || piece.kind === 'K') break;
+        blocker = { piece, rank, file };
+        rank += dr;
+        file += dc;
+        continue;
+      }
+      if (piece.color === enemy && isSliderForRay(piece, dr, dc)) {
+        pins.push({ piece: blocker.piece, rank: blocker.rank, file: blocker.file, by: { piece, rank, file } });
+      }
+      break;
+    }
+  }
+
+  return pins;
+}
+
+function findKingCoords(board: Board, color: Color): Coords | null {
+  try {
+    return findKing(board, color);
+  } catch {
+    return null;
+  }
+}
+
+function isSliderForRay(piece: Piece, dr: number, dc: number): boolean {
+  const diagonal = dr !== 0 && dc !== 0;
+  if (piece.kind === 'Q') return true;
+  if (piece.kind === 'B') return diagonal;
+  if (piece.kind === 'R') return !diagonal;
+  return false;
+}
+
+export function renderCheckEvasion(state: GameState): string[] {
+  if (!state.isCheck) return [];
+  const color = state.turn;
+  const enemy = color === 'white' ? 'black' : 'white';
+  const king = findKingCoords(state.board, color);
+  if (!king) return [];
+
+  const checkers = findAttackers(state.board, king, enemy);
+  const legal = getLegalMoves(state);
+  const captureAttacker: string[] = [];
+  const kingMoves: string[] = [];
+  const blockMoves: string[] = [];
+
+  const algebraicMoves = legal.map(m => {
+    return { move: m, san: moveToAlgebraic(state, m) };
+  });
+
+  for (const option of algebraicMoves) {
+    const piece = getPiece(state.board, option.move.from);
+    if (!piece) continue;
+    const capturesChecker = checkers.some(checker => {
+      return checker.file === option.move.to.file && checker.rank === option.move.to.rank;
+    });
+    if (capturesChecker) {
+      captureAttacker.push(option.san);
+    } else if (piece.kind === 'K') {
+      kingMoves.push(option.san);
+    } else {
+      blockMoves.push(option.san);
+    }
+  }
+
+  const lines: string[] = [];
+  if (captureAttacker.length > 0) lines.push(`Capture attacker: ${captureAttacker.join(', ')}`);
+  if (kingMoves.length > 0) lines.push(`King moves: ${kingMoves.join(', ')}`);
+  if (blockMoves.length > 0) lines.push(`Block/interpose: ${blockMoves.join(', ')}`);
+  return lines;
+}
+
+export function formatLegalDestinations(state: GameState): string[] {
+  const legal = getLegalMoves(state);
+  const grouped = new Map<string, { label: string; destinations: string[] }>();
+
+  for (const m of legal) {
+    const piece = getPiece(state.board, m.from);
+    if (!piece) continue;
+    const fromStr = toAlgebraic(m.from);
+    const key = `${piece.color}:${piece.kind}:${fromStr}`;
+    const group = grouped.get(key) ?? { label: `${UNICODE[piece.color][piece.kind]}${fromStr}`, destinations: [] };
+    const destination = m.promotion ? `${toAlgebraic(m.to)}=${m.promotion}` : toAlgebraic(m.to);
+    group.destinations.push(destination);
+    grouped.set(key, group);
+  }
+
+  return [...grouped.values()].map(entry => `${entry.label}: ${entry.destinations.join(', ')}`);
+}
+
 // ── Serialize board for LLM injection ──────────────────────────
 // THE CORE PATTERN: full state snapshot, every turn, no history replay needed.
-export function serializeBoardForInjection(state: GameState): string {
+// Supports viewer perspective flipping and deep tactical analysis injection.
+export function serializeBoardForInjection(state: GameState, playerColor?: Color): string {
   const lines: string[] = [];
+  const viewerColor = playerColor ?? state.turn;
+  const isBlackViewer = viewerColor === 'black';
 
   lines.push(`═══ BOARD STATE — Move ${state.moveNumber}, ${state.turn.toUpperCase()} to play ═══`);
   lines.push('');
 
-  // Board grid (from black's perspective: rank 8 at top)
-  lines.push('    a   b   c   d   e   f   g   h');
+  // Perspective-oriented Row and Column orders
+  const rowOrder = isBlackViewer ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
+  const colOrder = isBlackViewer ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
+
+  const filesHeader = colOrder.map(col => FILES[col]).join('   ');
+  lines.push(`    ${filesHeader}`);
   lines.push('  ┌───┬───┬───┬───┬───┬───┬───┬───┐');
-  for (let r = 7; r >= 0; r--) {
-    const cells = state.board[r].map((sq, f) => {
+
+  for (let i = 0; i < rowOrder.length; i++) {
+    const r = rowOrder[i];
+    const cells = colOrder.map(f => {
+      const sq = state.board[r][f];
       if (!sq) {
-        // Checkerboard pattern for empty squares
         return (r + f) % 2 === 0 ? ' · ' : '   ';
       }
       return ` ${UNICODE[sq.color][sq.kind]} `;
     });
-    lines.push(`${r + 1} │${cells.join('│')}│ ${r + 1}`);
-    if (r > 0) {
+    const rankLabel = r + 1;
+    lines.push(`${rankLabel} │${cells.join('│')}│ ${rankLabel}`);
+    if (i < rowOrder.length - 1) {
       lines.push('  ├───┼───┼───┼───┼───┼───┼───┼───┤');
     }
   }
   lines.push('  └───┴───┴───┴───┴───┴───┴───┴───┘');
-  lines.push('    a   b   c   d   e   f   g   h');
+  lines.push(`    ${filesHeader}`);
   lines.push('');
 
   // Status line
@@ -581,6 +787,54 @@ export function serializeBoardForInjection(state: GameState): string {
   else if (state.isCheck) statusParts.push('CHECK');
   if (statusParts.length > 0) {
     lines.push(`⚠ Status: ${statusParts.join(', ')}`);
+  }
+
+  // Hanging pieces
+  const hanging = findHangingPieces(state.board, viewerColor);
+  if (hanging.length > 0) {
+    lines.push('⚠ YOUR HANGING PIECES (stabilize before attacking):');
+    for (const h of hanging) {
+      const defended = h.defended ? 'but defended' : '— UNDEFENDED';
+      const pieceStr = UNICODE[h.piece.color][h.piece.kind];
+      const attackerStr = UNICODE[h.attacker.piece.color][h.attacker.piece.kind];
+      lines.push(`  ${pieceStr}${toAlgebraic({ file: h.file, rank: h.rank })} attacked by ${attackerStr}${toAlgebraic({ file: h.attacker.file, rank: h.attacker.rank })} ${defended}`);
+    }
+  }
+
+  // Material
+  const whiteMaterial = materialCountColor(state.board, 'white');
+  const blackMaterial = materialCountColor(state.board, 'black');
+  const materialDiff = whiteMaterial - blackMaterial;
+  const materialLabel = materialDiff > 0
+    ? `White +${materialDiff}`
+    : materialDiff < 0
+      ? `Black +${Math.abs(materialDiff)}`
+      : 'Even material';
+  lines.push(`Material: White ${whiteMaterial} — Black ${blackMaterial} (${materialLabel})`);
+
+  // Check evasion
+  const evasion = renderCheckEvasion(state);
+  if (evasion.length > 0) {
+    lines.push('🛡 CHECK EVASION:');
+    for (const line of evasion) lines.push(`  ${line}`);
+  }
+
+  // Threats
+  const threats = findThreats(state.board, viewerColor);
+  if (threats.length > 0) {
+    lines.push(`⚠ THREATS to ${viewerColor}:`);
+    for (const line of threats) lines.push(`  ${line}`);
+  }
+
+  // Pins
+  const pins = findPins(state.board, viewerColor);
+  if (pins.length > 0) {
+    lines.push('📌 PINNED: Your pieces that cannot move without exposing your king:');
+    for (const pin of pins) {
+      const pieceStr = UNICODE[pin.piece.color][pin.piece.kind];
+      const byStr = UNICODE[pin.by.piece.color][pin.by.piece.kind];
+      lines.push(`  ${pieceStr}${toAlgebraic({ file: pin.file, rank: pin.rank })} — pinned by ${byStr}${toAlgebraic({ file: pin.by.file, rank: pin.by.rank })}`);
+    }
   }
 
   // Last move
@@ -608,23 +862,16 @@ export function serializeBoardForInjection(state: GameState): string {
     lines.push(`En passant: ${toAlgebraic(state.enPassantTarget)}`);
   }
 
-  // Legal moves
+  // Legal destinations by piece
+  const destinations = formatLegalDestinations(state);
+  if (destinations.length > 0) {
+    lines.push('Legal destinations by piece:');
+    for (const line of destinations) lines.push(`  ${line}`);
+  }
+
+  // Legal moves list
   const legal = getLegalMoves(state);
-  const algebraicMoves = legal.map(m => {
-    // Simple algebraic for the move list
-    const piece = getPiece(state.board, m.from)!;
-    let n = piece.kind === 'P' ? '' : piece.kind;
-    const isCapture = getPiece(state.board, m.to) !== null ||
-      (piece.kind === 'P' && state.enPassantTarget && coordsEqual(m.to, state.enPassantTarget));
-    if (isCapture) {
-      if (piece.kind === 'P') n += FILES[m.from.file];
-      n += 'x';
-    }
-    n += toAlgebraic(m.to);
-    if (m.promotion) n += '=' + m.promotion;
-    return n;
-  });
-  // Deduplicate
+  const algebraicMoves = legal.map(m => moveToAlgebraic(state, m));
   const uniqueMoves = [...new Set(algebraicMoves)];
   lines.push(`Legal moves (${uniqueMoves.length}): ${uniqueMoves.join(', ')}`);
 
@@ -632,4 +879,15 @@ export function serializeBoardForInjection(state: GameState): string {
   lines.push(`Your color: ${state.turn}. Reply with your move in algebraic notation (e.g., e4, Nf3, O-O).`);
 
   return lines.join('\n');
+}
+
+function materialCountColor(board: Board, color: Color): number {
+  let tot = 0;
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const p = board[r][f];
+      if (p && p.color === color) tot += PIECE_VALUES[p.kind];
+    }
+  }
+  return tot;
 }

@@ -13,6 +13,8 @@ export interface PlayerConfig {
   temperature?: number;
   /** If true, this is a human player (CLI input) */
   human?: boolean;
+  /** If true, asks the AI to explain its move and records the rationale */
+  explainMoves?: boolean;
 }
 
 const DEFAULT_SYSTEM_PROMPT = `You are a chess grandmaster. You will be shown the complete board state and must choose the best move.
@@ -20,44 +22,91 @@ const DEFAULT_SYSTEM_PROMPT = `You are a chess grandmaster. You will be shown th
 Rules:
 1. You receive the FULL board state every turn — never try to remember previous positions.
 2. Analyze the position shown to you RIGHT NOW. That is the only truth.
-3. Reply with ONLY your move in standard algebraic notation (e.g., e4, Nf3, Bb5, O-O, exd5, Qxf7#).
-4. Do not explain your reasoning unless asked. Just the move.
-5. The move MUST be from the legal moves list provided.
+3. Reply with standard algebraic notation (e.g., e4, Nf3, Bb5, O-O, exd5, Qxf7#).
+4. The move MUST be from the legal moves list provided.
 
 You play to WIN. Be aggressive but sound.`;
+
+export const EXPLAIN_MOVES_PROMPT_SUFFIX = [
+  'Explain moves is enabled for this turn.',
+  'Reply with exactly one JSON object and no markdown:',
+  '{"move":"<one legal move from the list>","reason":"<1-2 sentences: what alternative you considered and why this move is better>"}',
+  'Use only the keys move and reason.',
+  'The move value must match one legal move exactly; SAN preferred, UCI acceptable.',
+  '',
+  'Do not use brain icons.',
+  'Keep reason short — do your analysis internally, externalize only the conclusion.',
+].join('\n');
+
+function renderStrategicMemoryGradient(state: GameState, viewerColor: Color): string {
+  const records = state.moveRecords ?? [];
+  if (records.length === 0) return '';
+
+  const lines: string[] = [];
+  lines.push('═══ MOVE HISTORY RATIONALE (oldest → newest; opponent rationale hidden) ═══');
+
+  const rationaleThreshold = records.length - 8;
+
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    const moveNumber = Math.floor(i / 2) + 1;
+    const moveLabel = record.player === 'white'
+      ? `${moveNumber}. White: ${record.notation}`
+      : `${moveNumber}... Black: ${record.notation}`;
+
+    const keepRationale = record.player === viewerColor && i >= rationaleThreshold && record.thinking;
+    if (keepRationale) {
+      lines.push(`${moveLabel} — rationale: ${record.thinking}`);
+    } else {
+      lines.push(moveLabel);
+    }
+  }
+
+  lines.push('');
+  return lines.join('\n');
+}
 
 export class AIPlayer {
   private client: Anthropic;
   private config: PlayerConfig;
-  private conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
 
   constructor(config: PlayerConfig, apiKey?: string) {
     this.client = new Anthropic({ apiKey });
     this.config = config;
-    this.conversationHistory = [];
+    if (this.config.explainMoves === undefined) {
+      this.config.explainMoves = true;
+    }
   }
 
-  async getMove(state: GameState): Promise<{ move: Move; raw: string }> {
-    // THE INJECTION: full board state, every single turn
-    const boardPrompt = serializeBoardForInjection(state);
+  async getMove(state: GameState): Promise<{ move: Move; raw: string; thinking?: string }> {
+    const isExplainEnabled = this.config.explainMoves !== false;
 
-    // We keep a sliding window of the last few exchanges for continuity,
-    // but the board state injection means the AI never needs history to know the position.
-    this.conversationHistory.push({ role: 'user', content: boardPrompt });
+    // Build the dynamic visual board representation (flipped for perspective)
+    const boardPrompt = serializeBoardForInjection(state, this.config.color);
 
-    // Keep only last 10 exchanges to manage token usage
-    if (this.conversationHistory.length > 20) {
-      this.conversationHistory = this.conversationHistory.slice(-20);
+    // Build the strategic history rationale gradient
+    const historyPrompt = renderStrategicMemoryGradient(state, this.config.color);
+
+    // Assembly of the full state-injection prompt
+    let fullPrompt = historyPrompt + boardPrompt;
+
+    if (isExplainEnabled) {
+      fullPrompt += '\n\n' + EXPLAIN_MOVES_PROMPT_SUFFIX;
     }
+
+    // Temporary retry history array for the correction loop of this move
+    const retryHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [
+      { role: 'user', content: fullPrompt }
+    ];
 
     const maxRetries = 3;
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       const response = await this.client.messages.create({
-        model: this.config.model ?? 'claude-sonnet-4-20250514',
-        max_tokens: 50,
+        model: this.config.model ?? 'claude-3-5-sonnet-20241022',
+        max_tokens: isExplainEnabled ? 150 : 50,
         temperature: this.config.temperature ?? 0.3,
         system: this.config.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
-        messages: this.conversationHistory,
+        messages: retryHistory,
       });
 
       const raw = response.content
@@ -66,17 +115,37 @@ export class AIPlayer {
         .join('')
         .trim();
 
-      // Extract the move from the response — handle cases where the AI adds commentary
-      const moveStr = extractMoveFromResponse(raw);
+      let moveStr = '';
+      let thinking = '';
+
+      if (isExplainEnabled) {
+        // Try parsing JSON
+        try {
+          const jsonMatch = raw.match(/\{[\s\S]*?\}/);
+          if (jsonMatch) {
+            const parsed = JSON.parse(jsonMatch[0]);
+            moveStr = parsed.move ? String(parsed.move).trim() : '';
+            thinking = parsed.reason ? String(parsed.reason).trim() : '';
+          } else {
+            moveStr = extractMoveFromResponse(raw);
+          }
+        } catch {
+          moveStr = extractMoveFromResponse(raw);
+        }
+      } else {
+        moveStr = extractMoveFromResponse(raw);
+      }
+
+      if (!moveStr) {
+        moveStr = extractMoveFromResponse(raw);
+      }
 
       const move = parseAlgebraicMove(state, moveStr);
       if (move) {
-        // Record the assistant response
-        this.conversationHistory.push({ role: 'assistant', content: raw });
-        return { move, raw };
+        return { move, raw, thinking };
       }
 
-      // Invalid move — tell the AI and retry
+      // Invalid move — tell the AI and retry with the list of legal moves
       const legal = getLegalMoves(state);
       const legalStr = legal.map(m => {
         const p = state.board[m.from.rank][m.from.file];
@@ -84,15 +153,20 @@ export class AIPlayer {
         const prefix = p.kind === 'P' ? '' : p.kind;
         return prefix + String.fromCharCode(97 + m.to.file) + (m.to.rank + 1);
       });
-      const correction = `"${moveStr}" is not a legal move. Legal moves are: ${[...new Set(legalStr)].join(', ')}. Reply with ONLY a legal move.`;
-      this.conversationHistory.push({ role: 'assistant', content: raw });
-      this.conversationHistory.push({ role: 'user', content: correction });
+
+      const correction = `"${moveStr}" is not a legal move. Legal moves are: ${[...new Set(legalStr)].join(', ')}. Reply with ONLY a legal move ${isExplainEnabled ? 'in the requested JSON format' : ''}.`;
+      retryHistory.push({ role: 'assistant', content: raw });
+      retryHistory.push({ role: 'user', content: correction });
     }
 
     // Fallback: pick a random legal move
     const legal = getLegalMoves(state);
     const fallback = legal[Math.floor(Math.random() * legal.length)];
-    return { move: fallback, raw: `[FALLBACK] ${moveToAlgebraic(state, fallback)}` };
+    return {
+      move: fallback,
+      raw: `[FALLBACK] ${moveToAlgebraic(state, fallback)}`,
+      thinking: 'Choosing random fallback due to invalid legal move generation.'
+    };
   }
 }
 

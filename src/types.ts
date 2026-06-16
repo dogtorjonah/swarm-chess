@@ -24,6 +24,16 @@ export interface Coords {
   rank: number; // 0-7 (1-8)
 }
 
+// ── Rich Move Record ───────────────────────────────────────────
+export interface MoveRecord {
+  notation: string;
+  player: Color;
+  move: Move;
+  thinking: string;
+  raw: string;
+  timestamp: number;
+}
+
 // ── Game State (the "dental chart" — full snapshot every turn) ─
 export interface GameState {
   board: Board;
@@ -33,6 +43,7 @@ export interface GameState {
   castling: CastlingRights;
   enPassantTarget: Coords | null;
   moveHistory: string[]; // algebraic notation log
+  moveRecords?: MoveRecord[]; // rich move record log for rationale gradients
   captured: { white: PieceKind[]; black: PieceKind[] }; // pieces captured BY each color
   isCheck: boolean;
   isCheckmate: boolean;
