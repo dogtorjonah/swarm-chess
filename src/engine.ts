@@ -17,6 +17,13 @@ export interface PlayerConfig {
   explainMoves?: boolean;
 }
 
+/**
+ * Model used when PlayerConfig.model is not set. SWARM_CHESS_MODEL overrides it
+ * without a code change; the old pinned 'claude-3-5-sonnet-20241022' snapshot
+ * was retired upstream, so every move request failed and the game stopped.
+ */
+export const DEFAULT_MODEL = process.env.SWARM_CHESS_MODEL || 'claude-sonnet-4-5';
+
 const DEFAULT_SYSTEM_PROMPT = `You are a chess grandmaster. You will be shown the complete board state and must choose the best move.
 
 Rules:
@@ -102,7 +109,7 @@ export class AIPlayer {
     const maxRetries = 3;
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       const response = await this.client.messages.create({
-        model: this.config.model ?? 'claude-3-5-sonnet-20241022',
+        model: this.config.model ?? DEFAULT_MODEL,
         max_tokens: isExplainEnabled ? 150 : 50,
         temperature: this.config.temperature ?? 0.3,
         system: this.config.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
