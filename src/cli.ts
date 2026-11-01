@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 import { createInterface } from 'readline';
 import { Game, type GameEventHandler } from './game.js';
-import { AIPlayer, RandomPlayer } from './engine.js';
+import { AIPlayer, DEFAULT_MODEL, RandomPlayer } from './engine.js';
 import { serializeBoardForInjection, parseAlgebraicMove } from './board.js';
 import type { GameState, Color } from './types.js';
 
@@ -50,8 +50,8 @@ async function main() {
   switch (mode.trim()) {
     case '1': {
       // AI vs AI
-      const whiteModel = await ask('White model (default: claude-sonnet-4-20250514): ') || undefined;
-      const blackModel = await ask('Black model (default: claude-sonnet-4-20250514): ') || undefined;
+      const whiteModel = await ask(`White model (default: ${DEFAULT_MODEL}): `) || undefined;
+      const blackModel = await ask(`Black model (default: ${DEFAULT_MODEL}): `) || undefined;
 
       const white = new AIPlayer({ color: 'white', model: whiteModel });
       const black = new AIPlayer({ color: 'black', model: blackModel });
@@ -63,7 +63,7 @@ async function main() {
       // Human vs AI
       const humanColor = (await ask('Your color? [w]hite / [b]lack: ')).trim().toLowerCase();
       const isWhite = humanColor !== 'b';
-      const aiModel = await ask('AI model (default: claude-sonnet-4-20250514): ') || undefined;
+      const aiModel = await ask(`AI model (default: ${DEFAULT_MODEL}): `) || undefined;
 
       const humanPlayer = {
         human: true as const,

@@ -10,6 +10,10 @@ export interface PlayerConfig {
   color: Color;
   model?: string;
   systemPrompt?: string;
+  /**
+   * Sent only when set. Claude 4.7 and later models, including the default,
+   * return a 400 for a non-default value, so use it only with an older model.
+   */
   temperature?: number;
   /** If true, this is a human player (CLI input) */
   human?: boolean;
@@ -22,7 +26,15 @@ export interface PlayerConfig {
  * without a code change; the old pinned 'claude-3-5-sonnet-20241022' snapshot
  * was retired upstream, so every move request failed and the game stopped.
  */
-export const DEFAULT_MODEL = process.env.SWARM_CHESS_MODEL || 'claude-sonnet-4-5';
+export const DEFAULT_MODEL = process.env.SWARM_CHESS_MODEL || 'claude-sonnet-5-5';
+
+/**
+ * Upper limit on one reply, not a target. The default model thinks unless told
+ * otherwise and max_tokens covers thinking plus text, so the old 50 and 150
+ * limits could end a turn before it produced a move. The prompts keep the reply
+ * itself short.
+ */
+const MOVE_MAX_TOKENS = 16_000;
 
 const DEFAULT_SYSTEM_PROMPT = `You are a chess grandmaster. You will be shown the complete board state and must choose the best move.
 
@@ -110,8 +122,8 @@ export class AIPlayer {
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       const response = await this.client.messages.create({
         model: this.config.model ?? DEFAULT_MODEL,
-        max_tokens: isExplainEnabled ? 150 : 50,
-        temperature: this.config.temperature ?? 0.3,
+        max_tokens: MOVE_MAX_TOKENS,
+        ...(this.config.temperature === undefined ? {} : { temperature: this.config.temperature }),
         system: this.config.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
         messages: retryHistory,
       });
@@ -121,6 +133,10 @@ export class AIPlayer {
         .map(b => b.text)
         .join('')
         .trim();
+
+      // Thinking can use the whole limit and a refusal has no text. The API
+      // rejects an empty assistant turn, so ask again without adding one.
+      if (!raw) continue;
 
       let moveStr = '';
       let thinking = '';
